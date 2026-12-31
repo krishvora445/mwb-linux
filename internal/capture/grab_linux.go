@@ -97,12 +97,23 @@ func capabilityBits(f *os.File, evType uint, maxCode uint) ([]byte, error) {
 // On error the device is treated as virtual and skipped. Failing closed costs a
 // little local input leaking to X; failing open risks an input feedback loop,
 // which is far harder to diagnose.
+// isVirtualDevicePath reports whether a resolved sysfs input path belongs to a
+// uinput virtual device (/sys/devices/virtual/input/...). Bluetooth Low Energy
+// HID devices (HOGP) are exposed by the kernel uhid driver under
+// /sys/devices/virtual/misc/uhid/... — those are real physical hardware and
+// must NOT be treated as virtual uinput devices, otherwise Bluetooth mice and
+// keyboards leak local cursor movement (dual-cursor bug) while controlling the
+// remote machine.
+func isVirtualDevicePath(target string) bool {
+	return strings.Contains(target, "/devices/virtual/input/")
+}
+
 func isVirtualDevice(devPath string) bool {
 	target, err := filepath.EvalSymlinks(filepath.Join("/sys/class/input", filepath.Base(devPath)))
 	if err != nil {
 		return true
 	}
-	return strings.Contains(target, "/devices/virtual/")
+	return isVirtualDevicePath(target)
 }
 
 // isGrabTarget reports whether a device is a keyboard or a pointer, and so

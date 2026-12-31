@@ -62,9 +62,16 @@ No extra software needed on Windows beyond PowerToys, which bundles Mouse Withou
 
 ## Installation
 
-**PowerToys compatibility:** v0.6.3 defaults to PowerToys 0.101 or newer.
-If Windows runs PowerToys 0.100.2 or older, add `legacy_crypto = true` to
-`~/.config/mwb/config.toml` before upgrading. Keep your existing security key.
+**PowerToys compatibility:**
+- Latest PowerToys (`MWB\x01` `AuthenticatedStream`, AES-256-GCM): set `crypto_mode = "gcm"` in `~/.config/mwb/config.toml` (inbound `MWB\x01` connections are also auto-detected).
+- PowerToys 0.101 (AES-256-CBC with per-connection salt/IV): default (`crypto_mode = "cbc"`).
+- PowerToys 0.100.2 or older: set `crypto_mode = "legacy"` (or `legacy_crypto = true`).
+
+### Omarchy / Hyprland (Wayland) Setup
+
+This fork adds native **Hyprland IPC** edge detection, **Wayland clipboard** (`wl-copy`/`wl-paste`), **PowerToys `MWB\x01` AES-256-GCM** support, **Bluetooth LE (`uhid`)** mouse/keyboard isolation with hot-plug recovery, a **3-minute active retry → passive listen-only** reconnect window (`SIGUSR1` to reconnect on demand), a reliable **`Ctrl+Alt+Right`** return hotkey, and a full **Omarchy Quickshell top-bar widget + app launcher + systemd autostart** setup.
+
+See the step-by-step guide in **[extras/omarchy/README.md](extras/omarchy/README.md)** to set up everything (including the **MWB** button right next to the network icon in the Omarchy top bar and searchable **MWB** entry in the app launcher).
 
 ### One-Line Install (Ubuntu/Debian)
 
@@ -267,6 +274,9 @@ keep the client on a trusted network segment.
 | `remote_width` | 1920 | Remote screen width in pixels |
 | `remote_height` | 1080 | Remote screen height in pixels |
 | `edge` | left | Screen edge for switching: `left` or `right` |
+| `bidi` | false | Enable bidirectional input (`true` = Linux ↔ Windows without needing `-bidi`) |
+| `retry_timeout` | 3m | How long to actively dial outbound before switching to passive listen-only mode (send `SIGUSR1` to restart active retries) |
+| `crypto_mode` | cbc | Wire encryption scheme: `"gcm"` (latest PowerToys `MWB\x01` AES-256-GCM), `"cbc"` (PowerToys 0.101), or `"legacy"` (PowerToys ≤ 0.100.2) |
 | `clipboard` | true | Clipboard sync: set `false` to disable text/image sharing |
 | `accel_multiplier` | 2.0 | Cursor speed when controlling Windows. Lower it (e.g. `1.0`, `0.5`) if the Windows cursor feels too fast |
 | `inbound_multiplier` | 1.0 | Cursor speed when Windows controls Linux. `1.0` mirrors Windows exactly; raise it for faster inbound movement |
@@ -300,13 +310,21 @@ keep the client on a trusted network segment.
 | `-bidi` | false | Enable bidirectional input (Linux → Windows) |
 | `-edge` | *(from config)* | Override edge from config: `left` or `right` |
 | `-no-clipboard` | false | Disable clipboard sharing (overrides config) |
+| `-retry-timeout` | *(from config)* | Override active retry duration before listen-only mode (e.g. `3m`) |
 | `-debug` | false | Enable debug logging |
 | `-config` | ~/.config/mwb/config.toml | Config file path |
+
+### Keyboard Shortcut & Signals
+
+- **`Ctrl+Alt+Right`**: Force cursor and keyboard control back to this Linux PC while controlling Windows (releases held modifiers on Windows so keys don't stick).
+- **`SIGUSR1`** (`systemctl --user reload mwb.service`): Trigger an immediate reconnect / restart the 3-minute active retry window.
 
 ### Windows Side Requirements
 
 - **PowerToys** installed with Mouse Without Borders enabled
+- **Device layout order** matches your desk (e.g. if Linux is on the LEFT and Windows is on the RIGHT with `edge = "right"`, place `[linux] [windows]` in that exact order in PowerToys)
 - **"Move mouse relatively"** set to **OFF** (required for bidirectional mode)
+- **"Easy mouse"** set to **Enabled**
 - **"Share clipboard"** set to **ON** (for clipboard sync)
 - **"Block screen saver on other machines"** set to **ON** (recommended, keeps connection alive)
 - Security key shared with Linux client

@@ -257,6 +257,37 @@ func TestIsVirtualDevice_UnknownPathIsTreatedAsVirtual(t *testing.T) {
 	}
 }
 
+func TestIsVirtualDevicePath_ExcludesUinputAllowsBluetoothUHID(t *testing.T) {
+	tests := []struct {
+		name   string
+		target string
+		want   bool
+	}{
+		{
+			name:   "mwb uinput virtual mouse",
+			target: "/sys/devices/virtual/input/input28/event3",
+			want:   true,
+		},
+		{
+			name:   "Bluetooth LE HOGP mouse via uhid",
+			target: "/sys/devices/virtual/misc/uhid/0005:32C2:6621.0005/input/input30/event20",
+			want:   false,
+		},
+		{
+			name:   "USB mouse on PCI bus",
+			target: "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-9/1-9:1.0/0003:1A2C:4D7E.0002/input/input6/event6",
+			want:   false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isVirtualDevicePath(tc.target); got != tc.want {
+				t.Fatalf("isVirtualDevicePath(%q) = %v, want %v", tc.target, got, tc.want)
+			}
+		})
+	}
+}
+
 // --- hot-plug tracking ---
 
 // Wireless receivers re-enumerate on wake and users plug in devices mid-session.
@@ -298,6 +329,42 @@ func TestRefreshDevices_DropsVanishedDevices(t *testing.T) {
 
 	if still {
 		t.Error("a device whose node no longer exists must be dropped from tracking")
+	}
+}
+
+func TestRefreshDevices_ReplacesReplacedNodeAtSamePath(t *testing.T) {
+	dir := t.TempDir()
+	node := filepath.Join(dir, "event20")
+
+	oldFile, err := os.Create(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace the file at the same path (simulating Bluetooth disconnect + reconnect
+	// reusing /dev/input/event20).
+	if err := os.Remove(node); err != nil {
+		t.Fatal(err)
+	}
+	newFile, err := os.Create(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = newFile.Close()
+
+	c := &Capturer{
+		active:        true,
+		stopCh:        make(chan struct{}),
+		findDevicesFn: func() ([]string, error) { return []string{node}, nil },
+		devices:       map[string]*trackedDevice{node: {file: oldFile, grab: true}},
+	}
+	c.refreshDevices()
+	defer c.Stop()
+
+	c.mu.Lock()
+	cur := c.devices[node]
+	c.mu.Unlock()
+	if cur == nil || cur.file == oldFile {
+		t.Fatal("refreshDevices did not replace stale fd when a new device reused the same path")
 	}
 }
 

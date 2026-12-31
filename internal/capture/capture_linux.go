@@ -462,7 +462,7 @@ func (c *Capturer) addDevice(path string) {
 
 	go func() {
 		defer c.wg.Done()
-		c.monitorDevice(f)
+		c.monitorDevice(path, f)
 	}()
 }
 
@@ -496,7 +496,18 @@ func (c *Capturer) refreshDevices() {
 	}
 	var gone []*os.File
 	for path, d := range c.devices {
-		if _, ok := live[path]; !ok {
+		_, ok := live[path]
+		if ok {
+			// A reconnected Bluetooth/USB device can reuse the exact same
+			// /dev/input/eventN path. Compare the open fd against the current
+			// path on disk so a stale fd is replaced instead of skipped.
+			if openInfo, err1 := d.file.Stat(); err1 == nil {
+				if diskInfo, err2 := os.Stat(path); err2 == nil && !os.SameFile(openInfo, diskInfo) {
+					ok = false
+				}
+			}
+		}
+		if !ok {
 			gone = append(gone, d.file)
 			delete(c.devices, path)
 		}
@@ -837,8 +848,18 @@ func findInputDevices() ([]string, error) {
 	return devices, nil
 }
 
-func (c *Capturer) monitorDevice(f *os.File) {
-	defer f.Close() //nolint:errcheck
+func (c *Capturer) monitorDevice(path string, f *os.File) {
+	defer func() {
+		// Evict this fd from c.devices on exit (e.g. ENODEV when a Bluetooth
+		// mouse sleeps/disconnects) so a reconnected device that reuses the
+		// same /dev/input/eventN path is freshly opened and grabbed.
+		c.mu.Lock()
+		if d, ok := c.devices[path]; ok && d.file == f {
+			delete(c.devices, path)
+		}
+		c.mu.Unlock()
+		_ = f.Close()
+	}()
 	slog.Debug("monitoring device", "path", f.Name())
 	buf := make([]byte, inputEventSize*32)
 	for {
