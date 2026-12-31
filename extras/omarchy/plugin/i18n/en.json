@@ -1,0 +1,23 @@
+{
+  "title": "Mouse Without Borders",
+  "button.label": "MWB",
+  "status.connected": "Connected",
+  "status.connecting": "Connecting…",
+  "status.listening": "Listening",
+  "status.stopped": "Stopped",
+  "status.failed": "Error",
+  "detail.peer": "Peer: %1",
+  "detail.host": "Host: %1",
+  "detail.layout": "Edge: %1 · Ctrl+Alt+Right returns",
+  "detail.cursorRemote": "Cursor on %1",
+  "detail.cursorLocal": "Cursor on this PC",
+  "detail.listeningHint": "Waiting for laptop to reconnect",
+  "action.reconnect": "Reconnect",
+  "action.start": "Start & Connect",
+  "action.stop": "Stop",
+  "tooltip.connected": "MWB · Connected to %1\nLeft-click: menu · Right-click: reconnect",
+  "tooltip.connecting": "MWB · Connecting to %1…\nLeft-click: menu · Right-click: reconnect",
+  "tooltip.listening": "MWB · Listening for laptop\nLeft-click: menu · Right-click: reconnect",
+  "tooltip.stopped": "MWB · Stopped\nLeft-click: menu · Right-click: reconnect",
+  "tooltip.failed": "MWB · Service error\nLeft-click: menu · Right-click: reconnect"
+}

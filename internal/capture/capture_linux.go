@@ -68,35 +68,41 @@ type ScreenInfo struct {
 
 // Capturer monitors input and forwards events to the remote MWB host.
 type Capturer struct {
-	conn          *network.Conn
-	screen        ScreenInfo
-	active        bool   // true = cursor is on this machine
-	edgeSide      string // "left" or "right"
-	mu            sync.Mutex
-	grabMu        sync.Mutex                 // serializes isolation changes; never held with mu
-	setGrabFn     func(*os.File, bool) error // test seam; nil uses the real ioctl
-	findDevicesFn func() ([]string, error)   // test seam; nil scans /dev/input
-	pointer       pointerPositioner          // one persistent X11 connection for edge polling
-	stopCh        chan struct{}
-	wg            sync.WaitGroup            // tracks all goroutines for clean Stop()
-	devices       map[string]*trackedDevice // open /dev/input/event* fds, keyed by path
-	stopped       bool                      // set by Stop(); blocks new goroutines racing wg.Wait
-	lastSwitch    time.Time                 // debounce outgoing switches
-	switchSent    time.Time                 // when we last sent switch packets
-	lastActivated time.Time                 // when cursor last arrived on this machine
-	remoteX       int32                     // virtual cursor position on remote (pixels)
-	remoteY       int32                     // virtual cursor position on remote (pixels)
-	remoteW       int32                     // detected remote screen width
-	remoteH       int32                     // detected remote screen height
-	accelMult     float64                   // scaling applied to raw evdev deltas (config: accel_multiplier)
-	edgeY         int32                     // Y position where cursor left local screen
-	canSwitch     bool                      // true once cursor has been away from edge since activation
-	canReturn     bool                      // true once cursor has moved away from the remote return edge
-	hotkeyCtrl    bool                      // tracks Ctrl key state for hotkey detection
-	hotkeyAlt     bool                      // tracks Alt key state for hotkey detection
+	conn            *network.Conn
+	screen          ScreenInfo
+	active          bool   // true = cursor is on this machine
+	edgeSide        string // "left" or "right"
+	mu              sync.Mutex
+	grabMu          sync.Mutex                 // serializes isolation changes; never held with mu
+	setGrabFn       func(*os.File, bool) error // test seam; nil uses the real ioctl
+	findDevicesFn   func() ([]string, error)   // test seam; nil scans /dev/input
+	pointer         pointerPositioner          // one persistent X11 connection for edge polling
+	stopCh          chan struct{}
+	wg              sync.WaitGroup            // tracks all goroutines for clean Stop()
+	devices         map[string]*trackedDevice // open /dev/input/event* fds, keyed by path
+	stopped         bool                      // set by Stop(); blocks new goroutines racing wg.Wait
+	lastSwitch      time.Time                 // debounce outgoing switches
+	switchSent      time.Time                 // when we last sent switch packets
+	lastActivated   time.Time                 // when cursor last arrived on this machine
+	lastRemoteMove  time.Time                 // when local evdev last moved the remote cursor
+	remoteX         int32                     // virtual cursor position on remote (pixels)
+	remoteY         int32                     // virtual cursor position on remote (pixels)
+	remoteW         int32                     // detected remote screen width
+	remoteH         int32                     // detected remote screen height
+	accelMult       float64                   // scaling applied to raw evdev deltas (config: accel_multiplier)
+	edgeY           int32                     // Y position where cursor left local screen
+	canSwitch       bool                      // true once cursor has been away from edge since activation
+	canReturn       bool                      // true once cursor has moved away from the remote return edge
+	hotkeyLeftCtrl  bool                      // tracks Left Ctrl state for hotkey detection
+	hotkeyRightCtrl bool                      // tracks Right Ctrl state for hotkey detection
+	hotkeyLeftAlt   bool                      // tracks Left Alt state for hotkey detection
+	hotkeyRightAlt  bool                      // tracks Right Alt state for hotkey detection
 	// OnActivated runs whenever this capturer transitions from remote control
 	// back to local ownership, including its own virtual-edge return path.
 	OnActivated func()
+	// OnOwnershipChanged runs whenever cursor ownership switches between local
+	// (active=true) and remote (active=false).
+	OnOwnershipChanged func(active bool)
 }
 
 // trackedDevice is one open /dev/input/event* node.
@@ -119,7 +125,7 @@ func New(conn *network.Conn, screen ScreenInfo, edgeSide string) *Capturer {
 		remoteW:   defaultRemoteWidth,
 		remoteH:   defaultRemoteHeight,
 		accelMult: defaultAccelMultiplier,
-		canSwitch: true, // allow first switch immediately
+		canSwitch: false, // arm once cursor is observed away from the switch edge
 	}
 }
 
@@ -133,6 +139,7 @@ func (c *Capturer) SetActive(active bool) {
 	c.active = active
 	shouldEnable := active && !wasActive
 	onActivated := c.OnActivated
+	onOwnershipChanged := c.OnOwnershipChanged
 	if shouldEnable {
 		c.switchSent = time.Time{}
 		c.lastActivated = time.Now()
@@ -148,6 +155,42 @@ func (c *Capturer) SetActive(active bool) {
 		if onActivated != nil {
 			onActivated()
 		}
+	}
+	if wasActive != active && onOwnershipChanged != nil {
+		onOwnershipChanged(active)
+	}
+}
+
+// ReleaseForInboundMouse restores local ownership when the remote peer starts
+// sending inbound mouse events (e.g. from the laptop's own mouse or trackpad)
+// while local devices are still grabbed. Unlike SetActive(true), it does not
+// recenter the cursor over the remote peer's incoming coordinates.
+func (c *Capturer) ReleaseForInboundMouse() {
+	c.mu.Lock()
+	if c.active {
+		c.mu.Unlock()
+		return
+	}
+	if !c.switchSent.IsZero() && time.Since(c.switchSent) < 200*time.Millisecond {
+		c.mu.Unlock()
+		return
+	}
+	slog.Info("inbound mouse received from remote — releasing local input grab")
+	c.active = true
+	c.switchSent = time.Time{}
+	c.lastActivated = time.Now()
+	c.canSwitch = false
+	c.canReturn = false
+	onActivated := c.OnActivated
+	onOwnershipChanged := c.OnOwnershipChanged
+	c.mu.Unlock()
+
+	c.applyIsolation()
+	if onActivated != nil {
+		onActivated()
+	}
+	if onOwnershipChanged != nil {
+		onOwnershipChanged(true)
 	}
 }
 
@@ -226,10 +269,12 @@ func (c *Capturer) AcceptsReclaim(requestX int32) bool {
 	}
 }
 
-// AcceptsActivation reports whether a MachineSwitched notification is
-// compatible with the edge this Linux screen shares with the remote. Windows can
-// emit MachineSwitched from the remote machine's far edge if its matrix wraps or
-// is rotated; that must not bring local control back.
+// AcceptsActivation reports whether a MachineSwitched notification should
+// return local control. We only reject it during the brief post-switch bounce
+// window or when the local mouse just hit the remote's *far* opposite edge
+// (wrap-around protection). We intentionally do NOT require c.remoteX <= margin
+// because open-loop cursor drift or using the remote laptop's own trackpad
+// moves Windows' real cursor independently of c.remoteX.
 func (c *Capturer) AcceptsActivation() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -237,22 +282,31 @@ func (c *Capturer) AcceptsActivation() bool {
 	if c.active {
 		return true
 	}
+	if !c.switchSent.IsZero() && time.Since(c.switchSent) < 200*time.Millisecond {
+		return false
+	}
 
 	remoteW := c.remoteW
 	if remoteW <= 0 {
 		remoteW = defaultRemoteWidth
 	}
 
-	// A smaller landing must not fall inside the accepted return margin.
-	margin := min(int32(remoteReturnMargin), remoteEntryInset(remoteW)/2)
-	switch c.edgeSide {
-	case "left":
-		return c.remoteX >= remoteW-margin
-	case "right":
-		return c.remoteX <= margin
-	default:
-		return true
+	// Only block wrap-around from the far opposite edge when local evdev was
+	// actively driving the remote cursor there.
+	if !c.lastRemoteMove.IsZero() && time.Since(c.lastRemoteMove) < 500*time.Millisecond {
+		margin := min(int32(remoteReturnMargin), remoteEntryInset(remoteW)/2)
+		switch c.edgeSide {
+		case "left":
+			if c.remoteX <= margin {
+				return false
+			}
+		case "right":
+			if c.remoteX >= remoteW-margin {
+				return false
+			}
+		}
 	}
+	return true
 }
 
 // UpdateRemoteScreen detects remote screen dimensions from incoming Mouse packets.
@@ -541,10 +595,14 @@ func (c *Capturer) pollCursorEdge() {
 				c.remoteX = pixelX
 				c.remoteY = int32(float64(y) / float64(c.screen.Height) * float64(c.remoteH))
 				c.canReturn = false // must move away from return edge first
+				onOwnershipChanged := c.OnOwnershipChanged
 				c.mu.Unlock()
 
 				// Suppress local input (synchronous — one ioctl per device)
 				c.applyIsolation()
+				if onOwnershipChanged != nil {
+					onOwnershipChanged(false)
+				}
 
 				// Send mouse burst to the entry position on remote
 				// Multiple packets help Windows MWB register the switch reliably
@@ -867,6 +925,7 @@ func (c *Capturer) handleRel(ev inputEvent) {
 
 	switch ev.Code {
 	case relX:
+		c.lastRemoteMove = time.Now()
 		c.remoteX += applyAcceleration(ev.Value, c.accelMult)
 		if c.remoteX < 0 {
 			c.remoteX = 0
@@ -875,6 +934,7 @@ func (c *Capturer) handleRel(ev inputEvent) {
 			c.remoteX = c.remoteW
 		}
 	case relY:
+		c.lastRemoteMove = time.Now()
 		c.remoteY += applyAcceleration(ev.Value, c.accelMult)
 		if c.remoteY < 0 {
 			c.remoteY = 0
@@ -929,6 +989,7 @@ func (c *Capturer) handleRel(ev inputEvent) {
 		slog.Info("remote edge hit — switching back to Ubuntu", "remoteX", c.remoteX, "remoteY", remY)
 		c.active = true
 		onActivated := c.OnActivated
+		onOwnershipChanged := c.OnOwnershipChanged
 		c.switchSent = time.Time{}
 		c.lastActivated = time.Now()
 		c.canSwitch = false // block re-trigger until cursor moves away from edge
@@ -944,6 +1005,9 @@ func (c *Capturer) handleRel(ev inputEvent) {
 		if onActivated != nil {
 			onActivated()
 		}
+		if onOwnershipChanged != nil {
+			onOwnershipChanged(true)
+		}
 		c.mu.Lock()
 		return
 	}
@@ -955,21 +1019,62 @@ func (c *Capturer) handleRel(ev inputEvent) {
 }
 
 func (c *Capturer) handleKey(ev inputEvent) {
-	// Track Ctrl+Alt for hotkey — guarded by c.mu via handleEvent → monitorDevice path.
-	// Left/right Ctrl (29, 97) and Left/right Alt (56, 100).
-	if ev.Code == 29 || ev.Code == 97 {
-		c.hotkeyCtrl = ev.Value == 1
+	// Track Left/Right Ctrl (29, 97) and Left/Right Alt (56, 100) under c.mu.
+	// Use ev.Value != 0 so key auto-repeat (Value == 2) keeps the modifier held.
+	var forceReturn bool
+	var releaseVKs []int32
+	c.mu.Lock()
+	switch ev.Code {
+	case input.KEY_LEFTCTRL:
+		c.hotkeyLeftCtrl = ev.Value != 0
+	case input.KEY_RIGHTCTRL:
+		c.hotkeyRightCtrl = ev.Value != 0
+	case input.KEY_LEFTALT:
+		c.hotkeyLeftAlt = ev.Value != 0
+	case input.KEY_RIGHTALT:
+		c.hotkeyRightAlt = ev.Value != 0
 	}
-	if ev.Code == 56 || ev.Code == 100 {
-		c.hotkeyAlt = ev.Value == 1
-	}
-	// Ctrl+Alt+Right = force return to Ubuntu
-	if ev.Code == 106 && ev.Value == 1 && c.hotkeyCtrl && c.hotkeyAlt {
-		if !c.IsActive() {
-			slog.Info("hotkey Ctrl+Alt+Right: returning to Ubuntu")
-			c.SetActive(true)
-			return
+	ctrlHeld := c.hotkeyLeftCtrl || c.hotkeyRightCtrl
+	altHeld := c.hotkeyLeftAlt || c.hotkeyRightAlt
+	// Ctrl+Alt+Right = force control back to this PC.
+	if ev.Code == input.KEY_RIGHT && ev.Value == 1 && ctrlHeld && altHeld && !c.active {
+		forceReturn = true
+		if c.hotkeyLeftCtrl {
+			releaseVKs = append(releaseVKs, 0xA2) // VK_LCONTROL
 		}
+		if c.hotkeyRightCtrl {
+			releaseVKs = append(releaseVKs, 0xA3) // VK_RCONTROL
+		}
+		if c.hotkeyLeftAlt {
+			releaseVKs = append(releaseVKs, 0xA4) // VK_LMENU
+		}
+		if c.hotkeyRightAlt {
+			releaseVKs = append(releaseVKs, 0xA5) // VK_RMENU
+		}
+		c.hotkeyLeftCtrl = false
+		c.hotkeyRightCtrl = false
+		c.hotkeyLeftAlt = false
+		c.hotkeyRightAlt = false
+	}
+	c.mu.Unlock()
+
+	if forceReturn {
+		slog.Info("hotkey Ctrl+Alt+Right: forcing control back to local PC")
+		// Release modifiers already forwarded to Windows so they don't stick.
+		if c.conn != nil {
+			for _, vk := range releaseVKs {
+				pkt := &protocol.Packet{
+					Type: protocol.Keyboard,
+					Src:  c.conn.MachineID,
+					Des:  c.conn.RemoteID,
+				}
+				pkt.Keyboard.WVk = vk
+				pkt.Keyboard.DwFlags = protocol.LLKHF_UP
+				_ = c.conn.SendPacket(pkt)
+			}
+		}
+		c.SetActive(true)
+		return
 	}
 
 	// Mouse buttons
@@ -1035,6 +1140,9 @@ func (c *Capturer) handleKey(ev inputEvent) {
 		dwFlags = protocol.LLKHF_UP
 	}
 
+	if c.conn == nil {
+		return
+	}
 	pkt := &protocol.Packet{
 		Type: protocol.Keyboard,
 		Src:  c.conn.MachineID,

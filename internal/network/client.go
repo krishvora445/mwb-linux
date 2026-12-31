@@ -2,9 +2,12 @@
 package network
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,15 +28,16 @@ const (
 // Conn represents an established, encrypted MWB connection.
 type Conn struct {
 	raw        net.Conn
-	enc        *protocol.EncryptWriter
-	dec        *protocol.DecryptReader
+	enc        io.Writer
+	dec        io.Reader
+	authStream *protocol.AuthenticatedStream // non-nil for MWB\x01 AES-GCM streams
 	magic      uint32
 	MachineID  uint32
 	RemoteID   uint32
 	LocalName  string
 	RemoteName string
 	nextID     atomic.Int32
-	sendMu     sync.Mutex // guards enc.Write — CBC mode is not goroutine-safe
+	sendMu     sync.Mutex // guards enc.Write — stream cipher state is not goroutine-safe
 }
 
 // Cached key material — PBKDF2 is expensive (50k iterations), only derive once.
@@ -51,6 +55,10 @@ var (
 // set once at startup from config, ahead of any connection attempt.
 var legacyCrypto atomic.Bool
 
+// authStreamCrypto selects PowerToys' MWB\x01 AES-256-GCM AuthenticatedStream
+// protocol (introduced after PowerToys 0.101).
+var authStreamCrypto atomic.Bool
+
 // SetLegacyCrypto selects the pre-0.101 PowerToys stream encryption: a fixed
 // PBKDF2 salt and IV at 50,000 iterations, rather than the per-connection
 // random salt and IV that PowerToys has sent in the clear since 0.101. Call it
@@ -58,6 +66,21 @@ var legacyCrypto atomic.Bool
 func SetLegacyCrypto(on bool) {
 	legacyCrypto.Store(on)
 }
+
+// SetAuthStream selects PowerToys' MWB\x01 AES-256-GCM AuthenticatedStream
+// transport. Call it before opening any connection.
+func SetAuthStream(on bool) {
+	authStreamCrypto.Store(on)
+}
+
+// bufferedReadWriter pairs a peeked bufio.Reader with the underlying writer.
+type bufferedReadWriter struct {
+	r *bufio.Reader
+	w io.Writer
+}
+
+func (b *bufferedReadWriter) Read(p []byte) (int, error)  { return b.r.Read(p) }
+func (b *bufferedReadWriter) Write(p []byte) (int, error) { return b.w.Write(p) }
 
 // resetKeyCacheLocked drops cached material when the security key changes.
 // Callers must hold keyMu.
@@ -119,12 +142,36 @@ func newDecryptReader(r io.Reader, securityKey string) (*protocol.DecryptReader,
 	return protocol.NewDecryptReaderWithHeader(r, securityKey)
 }
 
-// newSecureStream configures TCP options, creates the AES-CBC streams and
-// performs the IV block exchange. It stops before the handshake, because the
-// file-transfer channel shares this encrypted prefix but continues differently
-// on the adjacent clipboard port: it sends a raw Clipboard/ClipboardPush DATA
-// struct where the control channel sends a stamped Handshake packet.
+// stableMachineID is generated once per mwb process so that PowerToys'
+// MachinePool and TcpSockets always see the same MachineID for this host even
+// when transitioning between outbound and inbound sockets.
+var (
+	stableIDOnce sync.Once
+	stableID     uint32
+)
+
+func getProcessMachineID() uint32 {
+	stableIDOnce.Do(func() {
+		var b [4]byte
+		if _, err := rand.Read(b[:]); err == nil {
+			stableID = uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+		}
+		if stableID == 0 || stableID == protocol.IDAll {
+			stableID = 1
+		}
+	})
+	return stableID
+}
+
+// newSecureStream configures TCP options, creates the encrypted stream and
+// performs any transport-level handshake (MWB\x01 GCM hello+confirm or CBC IV
+// block exchange). Kept with the original signature for existing tests and
+// callers; defaults to outbound control role when authStream is enabled.
 func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time.Duration) (*Conn, error) {
+	return newSecureStreamForRole(raw, securityKey, machineName, timeout, true, false)
+}
+
+func newSecureStreamForRole(raw net.Conn, securityKey, machineName string, timeout time.Duration, isClient, isClipboard bool) (*Conn, error) {
 	if timeout <= 0 {
 		timeout = handshakeTimeout
 	}
@@ -143,12 +190,41 @@ func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time
 		_ = tc.SetReadBuffer(320 * 1024)
 	}
 
+	useAuth := authStreamCrypto.Load()
+	var transport io.ReadWriter = raw
+	if !useAuth && !isClient {
+		// Auto-detect inbound MWB\x01 AuthenticatedStream peers by peeking the
+		// 4-byte protocol magic without disturbing legacy/CBC streams.
+		br := bufio.NewReader(raw)
+		if hdr, err := br.Peek(len(protocol.AuthProtocolPrefix)); err == nil && bytes.Equal(hdr, protocol.AuthProtocolPrefix) {
+			useAuth = true
+		}
+		transport = &bufferedReadWriter{r: br, w: raw}
+	}
+
+	if useAuth {
+		stream, err := protocol.OpenAuthenticatedStream(transport, isClient, isClipboard, securityKey)
+		if err != nil {
+			return nil, fmt.Errorf("authenticated stream: %w", err)
+		}
+
+		return &Conn{
+			raw:        raw,
+			enc:        stream,
+			dec:        stream,
+			authStream: stream,
+			magic:      magic,
+			MachineID:  getProcessMachineID(),
+			LocalName:  machineName,
+		}, nil
+	}
+
 	// Send side first, receive side second. PowerToys builds its encrypted and
 	// decrypted streams lazily, so it may well read before it writes: if we
 	// blocked on its header before flushing our own, both ends would sit
 	// waiting for the other to speak first. The order is harmless in legacy
 	// mode, where neither side sends a header at all.
-	enc, err := newEncryptWriter(raw, securityKey)
+	enc, err := newEncryptWriter(transport, securityKey)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt stream: %w", err)
 	}
@@ -162,7 +238,7 @@ func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time
 		return nil, fmt.Errorf("send IV block: %w", err)
 	}
 
-	dec, err := newDecryptReader(raw, securityKey)
+	dec, err := newDecryptReader(transport, securityKey)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt stream: %w", err)
 	}
@@ -171,18 +247,12 @@ func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time
 		return nil, fmt.Errorf("read IV block: %w", err)
 	}
 
-	// Generate a machine ID from random data
-	machineID := uint32(ranData[0])<<24 | uint32(ranData[1])<<16 | uint32(ranData[2])<<8 | uint32(ranData[3])
-	if machineID == 0 || machineID == 255 {
-		machineID = 1
-	}
-
 	c := &Conn{
 		raw:       raw,
 		enc:       enc,
 		dec:       dec,
 		magic:     magic,
-		MachineID: machineID,
+		MachineID: getProcessMachineID(),
 		LocalName: machineName,
 	}
 
@@ -472,7 +542,7 @@ func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onF
 
 				slog.Info("incoming connection", "remote", raw.RemoteAddr())
 
-				conn, err := newSecureStream(raw, securityKey, machineName, handshakeTimeout)
+				conn, err := newSecureStreamForRole(raw, securityKey, machineName, handshakeTimeout, false, false)
 				if err != nil {
 					slog.Error("incoming stream setup failed", "remote", raw.RemoteAddr(), "err", err)
 					_ = raw.Close()
@@ -537,6 +607,10 @@ func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onF
 }
 
 func (c *Conn) doHandshake(machineName string, first *protocol.Packet) error {
+	if c.authStream != nil {
+		return c.doAuthHandshake(machineName, first)
+	}
+
 	hs := &protocol.Packet{
 		Type: protocol.Handshake,
 		ID:   1,
@@ -611,6 +685,42 @@ func (c *Conn) doHandshake(machineName string, first *protocol.Packet) error {
 	}
 
 	return fmt.Errorf("no HandshakeAck received")
+}
+
+// doAuthHandshake performs the single-packet machine identification exchange
+// used by PowerToys MWB\x01 AuthenticatedStream (PR #52944). Stream
+// authentication already completed in OpenAuthenticatedStream via record 0,
+// and sending extra Handshake or HandshakeAck packets causes PowerToys to
+// close the connection.
+func (c *Conn) doAuthHandshake(machineName string, first *protocol.Packet) error {
+	hs := &protocol.Packet{
+		Type: protocol.Handshake,
+		Src:  c.MachineID,
+		Des:  0,
+	}
+	hs.SetMachineName(machineName)
+	if err := c.SendPacket(hs); err != nil {
+		return fmt.Errorf("send auth handshake: %w", err)
+	}
+
+	pkt := first
+	if pkt == nil {
+		var err error
+		pkt, err = c.RecvPacket()
+		if err != nil {
+			return fmt.Errorf("recv auth handshake: %w", err)
+		}
+	}
+	if pkt.Type != protocol.Handshake {
+		return fmt.Errorf("expected Handshake identification packet, got type %d", pkt.Type)
+	}
+	if pkt.Src == 0 || pkt.Src == protocol.IDAll || pkt.MachineName() == "" {
+		return fmt.Errorf("invalid peer identification: src=%d name=%q", pkt.Src, pkt.MachineName())
+	}
+	c.RemoteName = pkt.MachineName()
+	c.RemoteID = pkt.Src
+	slog.Info("handshake complete (MWB\\x01)", "remote", c.RemoteName, "remoteID", c.RemoteID)
+	return nil
 }
 
 // Reader exposes the decrypted stream. The file-transfer channel reads its
@@ -721,6 +831,13 @@ func (c *Conn) Close() error {
 	return c.raw.Close()
 }
 
+// CloseSilent closes the underlying socket without sending ByeBye. Used when
+// replacing a superseded socket with a newer connection to the same peer so
+// PowerToys does not mark this machine as disconnected in its MachinePool.
+func (c *Conn) CloseSilent() error {
+	return c.raw.Close()
+}
+
 // DialFile opens a file-transfer connection to the peer.
 //
 // addr must be the peer's *clipboard* port, which is the base port, not the
@@ -749,7 +866,7 @@ func DialFile(addr, securityKey, machineName string, machineID uint32, timeout t
 		return nil, fmt.Errorf("dial file channel: %w", err)
 	}
 
-	c, err := newSecureStream(raw, securityKey, machineName, timeout)
+	c, err := newSecureStreamForRole(raw, securityKey, machineName, timeout, true, true)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -786,6 +903,15 @@ func DialFile(addr, securityKey, machineName string, machineID uint32, timeout t
 	}
 	c.RemoteName = reply.MachineName()
 	c.RemoteID = reply.Src
+	if c.authStream != nil {
+		// PowerToys Clipboard.FinishClipboardRequest calls CompleteWriting() on
+		// the receiver side right after the channel header exchange.
+		var probe [1]byte
+		if n, err := c.authStream.Read(probe[:]); n != 0 || !errors.Is(err, io.EOF) {
+			_ = raw.Close()
+			return nil, fmt.Errorf("finish file channel request: n=%d err=%v", n, err)
+		}
+	}
 	slog.Info("file channel accepted", "remote", c.RemoteName, "remoteID", c.RemoteID)
 
 	// The transfer itself is unbounded in time relative to a handshake.

@@ -285,3 +285,77 @@ func TestSecureStreamCurrentMode(t *testing.T) {
 		t.Fatalf("peer secure stream: %v", err)
 	}
 }
+
+func TestAuthenticatedStreamControlHandshake(t *testing.T) {
+	SetAuthStream(true)
+	t.Cleanup(func() { SetAuthStream(false) })
+
+	const securityKey = "TestSecurityKey!!"
+	magic := protocol.Get24BitHash(securityKey)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	serverDone := make(chan error, 1)
+	go func() {
+		raw, err := ln.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer func() { _ = raw.Close() }()
+
+		stream, err := protocol.OpenAuthenticatedStream(raw, false, false, securityKey)
+		if err != nil {
+			serverDone <- err
+			return
+		}
+
+		// PowerToys MWB\x01 sends one Handshake identification packet and reads one back.
+		hello := &protocol.Packet{Type: protocol.Handshake, Src: 42}
+		hello.SetMachineName("WIN-GCM")
+		buf := hello.Marshal()
+		protocol.StampPacket(buf, magic)
+		if _, err := stream.Write(buf); err != nil {
+			serverDone <- err
+			return
+		}
+
+		peerBuf := make([]byte, protocol.PacketSizeEx)
+		if _, err := io.ReadFull(stream, peerBuf); err != nil {
+			serverDone <- err
+			return
+		}
+		if err := protocol.ValidatePacket(peerBuf, magic); err != nil {
+			serverDone <- err
+			return
+		}
+		protocol.ClearStamp(peerBuf)
+		peerPkt, err := protocol.UnmarshalPacket(peerBuf)
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		if peerPkt.Type != protocol.Handshake || peerPkt.MachineName() != "omarchy" {
+			serverDone <- fmt.Errorf("unexpected peer handshake: type=%d name=%q", peerPkt.Type, peerPkt.MachineName())
+			return
+		}
+		serverDone <- nil
+	}()
+
+	conn, err := Connect(ln.Addr().String(), securityKey, "omarchy", 5*time.Second)
+	if err != nil {
+		t.Fatalf("Connect (MWB\\x01): %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if conn.RemoteName != "WIN-GCM" || conn.RemoteID != 42 {
+		t.Fatalf("remote = (%q, %d), want (WIN-GCM, 42)", conn.RemoteName, conn.RemoteID)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("server error: %v", err)
+	}
+}

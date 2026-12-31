@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=MWB
+GenericName=Mouse Without Borders
+Comment=Mouse Without Borders status, reconnect, and stop
+Keywords=mouse;borders;keyboard;clipboard;kvm;laptop;
+Exec=$HOME/.local/bin/mwb-ctl open
+Icon=input-mouse
+Terminal=false
+Categories=Utility;

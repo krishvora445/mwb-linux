@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVICE="mwb.service"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+STATUS_FILE="${RUNTIME_DIR}/mwb/status.json"
+
+cmd="${1:-status}"
+
+emit_status() {
+  local svc_state
+  svc_state="$(systemctl --user is-active "$SERVICE" 2>/dev/null || true)"
+  python3 - "$svc_state" "$STATUS_FILE" << 'PY'
+import json, os, sys
+
+svc_state = sys.argv[1].strip()
+status_file = sys.argv[2]
+
+data = {
+    "active": svc_state == "active",
+    "service": svc_state or "inactive",
+    "state": "stopped",
+    "remote": "",
+    "host": "",
+    "edge": "right",
+    "cursor": "local",
+    "retry_until": "",
+}
+
+if svc_state == "active":
+    data["state"] = "connecting"
+    if os.path.exists(status_file):
+        try:
+            with open(status_file, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            for k in ("state", "remote", "host", "edge", "cursor", "retry_until"):
+                if isinstance(raw.get(k), str):
+                    data[k] = raw[k][:80]
+        except Exception:
+            pass
+elif svc_state == "failed":
+    data["state"] = "failed"
+elif svc_state == "activating":
+    data["state"] = "connecting"
+
+print(json.dumps(data))
+PY
+}
+
+case "$cmd" in
+  status)
+    emit_status
+    ;;
+  reconnect)
+    if systemctl --user is-active --quiet "$SERVICE"; then
+      systemctl --user reload "$SERVICE"
+    else
+      systemctl --user start "$SERVICE"
+    fi
+    ;;
+  stop)
+    systemctl --user stop "$SERVICE" || true
+    ;;
+  open)
+    if ! omarchy-shell krishlinuxpc.mwb open >/dev/null 2>&1; then
+      if systemctl --user is-active --quiet "$SERVICE"; then
+        systemctl --user reload "$SERVICE"
+      else
+        systemctl --user start "$SERVICE"
+      fi
+    fi
+    ;;
+  toggle)
+    omarchy-shell krishlinuxpc.mwb toggle >/dev/null 2>&1 || true
+    ;;
+  *)
+    echo "Usage: mwb-ctl {status|reconnect|stop|open|toggle}" >&2
+    exit 2
+    ;;
+esac

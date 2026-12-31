@@ -80,5 +80,13 @@ func (fs FileSender) Send(paths []string) error {
 	defer func() { _ = conn.raw.Close() }()
 
 	w := &idleWriter{conn: conn.raw, w: conn.enc, timeout: fileWriteIdleTimeout}
-	return filetransfer.Send(w, path, fs.MaxSize)
+	if err := filetransfer.Send(w, path, fs.MaxSize); err != nil {
+		return err
+	}
+	if conn.authStream != nil {
+		if err := conn.authStream.CompleteWriting(); err != nil {
+			return fmt.Errorf("complete file channel stream: %w", err)
+		}
+	}
+	return nil
 }

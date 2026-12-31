@@ -6,9 +6,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
+
+const DefaultRetryTimeout = 3 * time.Minute
 
 type Config struct {
 	Host         string `toml:"host"`
@@ -18,7 +21,9 @@ type Config struct {
 	RemoteWidth  int    `toml:"remote_width"`
 	RemoteHeight int    `toml:"remote_height"`
 	Edge         string `toml:"edge"`
-	Clipboard    *bool  `toml:"clipboard"` // nil = unset, treated as enabled
+	Bidi         *bool  `toml:"bidi"`          // nil = unset, treated as disabled
+	RetryTimeout string `toml:"retry_timeout"` // active outbound retry duration (e.g. "3m"); empty = 3m
+	Clipboard    *bool  `toml:"clipboard"`     // nil = unset, treated as enabled
 
 	// FileTransfer controls the MWB file copy channel. nil = enabled.
 	FileTransfer *bool `toml:"file_transfer"`
@@ -29,6 +34,13 @@ type Config struct {
 	// ciphertext and derives at 100,000 iterations. nil = current scheme; set
 	// this only when the Windows peer is pinned to an older PowerToys.
 	LegacyCrypto *bool `toml:"legacy_crypto"`
+
+	// CryptoMode selects the wire encryption scheme:
+	//   "gcm"    - PowerToys MWB\x01 AuthenticatedStream (AES-256-GCM)
+	//   "cbc"    - PowerToys 0.101 AES-256-CBC with per-connection salt+IV
+	//   "legacy" - PowerToys <= 0.100.2 AES-256-CBC with fixed salt+IV
+	// Empty defaults to "cbc" unless legacy_crypto = true.
+	CryptoMode string `toml:"crypto_mode"`
 
 	// FileDir is retained only so older configs continue to decode. Clipboard
 	// files now use private cache staging and appear in a chosen folder on paste;
@@ -98,6 +110,20 @@ func Load(path string) (*Config, error) {
 	if cfg.Edge == "" {
 		cfg.Edge = "left"
 	}
+	if cfg.RetryTimeout != "" {
+		d, err := time.ParseDuration(cfg.RetryTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("config: invalid retry_timeout %q: %w", cfg.RetryTimeout, err)
+		}
+		if d < 0 {
+			return nil, fmt.Errorf("config: retry_timeout must be non-negative")
+		}
+	}
+	switch cfg.CryptoMode {
+	case "", "gcm", "cbc", "legacy":
+	default:
+		return nil, fmt.Errorf("config: invalid crypto_mode %q (expected gcm, cbc, or legacy)", cfg.CryptoMode)
+	}
 
 	// The config holds the plaintext security key — the only secret protecting
 	// input injection. Tighten permissions to owner-only (0600) so other local
@@ -145,6 +171,25 @@ func (c *Config) ClipboardPort() int {
 	return c.Port
 }
 
+// BidiEnabled reports whether bidirectional input sharing is enabled in config.
+// An absent key defaults to false, preserving receive-only default behavior.
+func (c *Config) BidiEnabled() bool {
+	return c.Bidi != nil && *c.Bidi
+}
+
+// RetryDuration returns how long mwb actively retries outbound connections
+// before switching to passive listen-only mode. Defaults to 3 minutes.
+func (c *Config) RetryDuration() time.Duration {
+	if c.RetryTimeout == "" {
+		return DefaultRetryTimeout
+	}
+	d, err := time.ParseDuration(c.RetryTimeout)
+	if err != nil || d < 0 {
+		return DefaultRetryTimeout
+	}
+	return d
+}
+
 // ClipboardEnabled reports whether clipboard sharing should run. An absent
 // clipboard key keeps it enabled, preserving the prior default behavior.
 func (c *Config) ClipboardEnabled() bool {
@@ -161,7 +206,19 @@ func (c *Config) FileTransferEnabled() bool {
 // encryption. An absent setting means the current scheme, which is what a
 // stock, up-to-date Windows peer speaks.
 func (c *Config) LegacyCryptoEnabled() bool {
+	if c.CryptoMode == "legacy" {
+		return true
+	}
+	if c.CryptoMode != "" {
+		return false
+	}
 	return c.LegacyCrypto != nil && *c.LegacyCrypto
+}
+
+// AuthStreamEnabled reports whether to speak PowerToys' MWB\x01 AES-256-GCM
+// AuthenticatedStream protocol.
+func (c *Config) AuthStreamEnabled() bool {
+	return c.CryptoMode == "gcm"
 }
 
 // FileDirectory resolves the legacy direct-download directory.

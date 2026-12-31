@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "krishlinuxpc.mwb",
+  "name": "MWB",
+  "version": "1.0.0",
+  "author": "krishlinuxpc",
+  "description": "Mouse Without Borders status, reconnect, and stop controls in the Omarchy bar",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "MWB",
+    "description": "Mouse Without Borders status, reconnect, and stop",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lucky-verma/mwb-linux/internal/input"
 )
 
 type blockingPointer struct {
@@ -149,33 +151,69 @@ func TestAcceptsReclaim_RightEdgeOnlyAcceptsLocalRightLanding(t *testing.T) {
 	}
 }
 
-func TestAcceptsActivation_LeftEdgeOnlyAcceptsRemoteRightEdge(t *testing.T) {
+func TestAcceptsActivation_LeftEdgeRejectsBounceAndFarEdgeAcceptsTrackpad(t *testing.T) {
 	c := &Capturer{active: false, edgeSide: "left", remoteW: 1920, remoteX: 1919}
 	if !c.AcceptsActivation() {
 		t.Fatal("left-edge setup should accept MachineSwitched from remote right/shared edge")
 	}
-	c.remoteX = 1720
+	// Bounce right after outbound switch must be rejected.
+	c.switchSent = time.Now()
 	if c.AcceptsActivation() {
-		t.Fatal("left-edge setup must reject MachineSwitched at the 200px remote entry offset")
+		t.Fatal("left-edge setup must reject immediate post-switch bounce")
 	}
+	c.switchSent = time.Time{}
+
+	// Drifted / remote-trackpad return (middle of screen) must be accepted.
+	c.remoteX = 960
+	if !c.AcceptsActivation() {
+		t.Fatal("left-edge setup should accept MachineSwitched when remote trackpad/drifted cursor crosses back")
+	}
+
+	// Active local mouse pushing into remote far-left edge must be rejected.
 	c.remoteX = 0
+	c.lastRemoteMove = time.Now()
 	if c.AcceptsActivation() {
-		t.Fatal("left-edge setup must reject MachineSwitched from remote far-left edge")
+		t.Fatal("left-edge setup must reject MachineSwitched from remote far-left edge during local mouse move")
 	}
 }
 
-func TestAcceptsActivation_RightEdgeOnlyAcceptsRemoteLeftEdge(t *testing.T) {
+func TestAcceptsActivation_RightEdgeRejectsBounceAndFarEdgeAcceptsTrackpad(t *testing.T) {
 	c := &Capturer{active: false, edgeSide: "right", remoteW: 1920, remoteX: 0}
 	if !c.AcceptsActivation() {
 		t.Fatal("right-edge setup should accept MachineSwitched from remote left/shared edge")
 	}
-	c.remoteX = 200
+	c.switchSent = time.Now()
 	if c.AcceptsActivation() {
-		t.Fatal("right-edge setup must reject MachineSwitched at the 200px remote entry offset")
+		t.Fatal("right-edge setup must reject immediate post-switch bounce")
 	}
+	c.switchSent = time.Time{}
+
+	// Drifted / remote-trackpad return must be accepted.
+	c.remoteX = 960
+	if !c.AcceptsActivation() {
+		t.Fatal("right-edge setup should accept MachineSwitched when remote trackpad/drifted cursor crosses back")
+	}
+
+	// Active local mouse pushing into remote far-right edge must be rejected.
 	c.remoteX = 1919
+	c.lastRemoteMove = time.Now()
 	if c.AcceptsActivation() {
-		t.Fatal("right-edge setup must reject MachineSwitched from remote far-right edge")
+		t.Fatal("right-edge setup must reject MachineSwitched from remote far-right edge during local mouse move")
+	}
+}
+
+func TestReleaseForInboundMouseReleasesWithoutRecenter(t *testing.T) {
+	c, grabbed := newFakeIsolated(t, 1)
+	c.applyIsolation()
+	pointer := &recordingPointer{}
+	c.pointer = pointer
+
+	c.ReleaseForInboundMouse()
+	if !c.IsActive() || grabbed() != 0 {
+		t.Fatalf("expected local control released, active=%v grabbed=%d", c.IsActive(), grabbed())
+	}
+	if pointer.moved {
+		t.Fatal("ReleaseForInboundMouse must not overwrite remote cursor coordinates with recenter()")
 	}
 }
 
@@ -336,10 +374,11 @@ func TestRemoteLandingMatchesTrackedPositionAndRejectsBounce(t *testing.T) {
 			if wire != int32(int64(pixel)*65535/int64(width)) {
 				t.Fatal("wire and tracked positions disagree")
 			}
-			c.active, c.remoteX = false, pixel
+			c.active, c.remoteX, c.switchSent = false, pixel, time.Now()
 			if c.AcceptsActivation() {
 				t.Fatal("accepted a bounce at entry")
 			}
+			c.switchSent = time.Time{}
 			if edge == "left" {
 				c.remoteX = width - 1
 			} else {
@@ -377,5 +416,24 @@ func TestReturnKeepsHeightAndRecentersBeforeRelease(t *testing.T) {
 	c.SetActive(true)
 	if pointer.x != entryClearance || pointer.y != 360 || grabbed() != 0 || c.canSwitch {
 		t.Fatalf("incorrect return: position=%d,%d grabbed=%d canSwitch=%v", pointer.x, pointer.y, grabbed(), c.canSwitch)
+	}
+}
+
+func TestHotkeyCtrlAltRightForcesLocalControlEvenAfterRepeat(t *testing.T) {
+	c, grabbed := newFakeIsolated(t, 1)
+	c.applyIsolation()
+	if grabbed() != 1 {
+		t.Fatal("device not isolated")
+	}
+
+	// Simulate Ctrl down, Ctrl auto-repeat (Value == 2), Alt down, Right down.
+	c.handleKey(inputEvent{Type: evKey, Code: input.KEY_LEFTCTRL, Value: 1})
+	c.handleKey(inputEvent{Type: evKey, Code: input.KEY_LEFTCTRL, Value: 2})
+	c.handleKey(inputEvent{Type: evKey, Code: input.KEY_LEFTALT, Value: 1})
+	c.handleKey(inputEvent{Type: evKey, Code: input.KEY_LEFTALT, Value: 2})
+	c.handleKey(inputEvent{Type: evKey, Code: input.KEY_RIGHT, Value: 1})
+
+	if !c.IsActive() || grabbed() != 0 {
+		t.Fatalf("Ctrl+Alt+Right did not force local control: active=%v grabbed=%d", c.IsActive(), grabbed())
 	}
 }

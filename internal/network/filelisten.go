@@ -103,7 +103,7 @@ func ListenFileChannel(port int, securityKey, machineName, allowedHost string, a
 // serveFileChannel completes the handshake on one inbound file connection and
 // hands the positioned stream to the caller's handler.
 func serveFileChannel(raw net.Conn, securityKey, machineName string, activeMachineID func() uint32, onFile InboundFile) {
-	conn, err := newSecureStream(raw, securityKey, machineName, handshakeTimeout)
+	conn, err := newSecureStreamForRole(raw, securityKey, machineName, handshakeTimeout, false, true)
 	if err != nil {
 		slog.Error("file channel stream setup failed", "remote", raw.RemoteAddr(), "err", err)
 		return
@@ -138,6 +138,15 @@ func serveFileChannel(raw net.Conn, securityKey, machineName string, activeMachi
 		slog.Warn("file channel: could not acknowledge peer",
 			"remote", raw.RemoteAddr(), "err", err)
 		return
+	}
+	if conn.authStream != nil && first.Type == protocol.ClipboardPush {
+		// Match PowerToys Clipboard.FinishClipboardRequest: receiver closes its
+		// write half with an empty GCM record before reading the file payload.
+		if err := conn.authStream.CompleteWriting(); err != nil {
+			slog.Warn("file channel: complete writing failed",
+				"remote", raw.RemoteAddr(), "err", err)
+			return
+		}
 	}
 
 	slog.Info("inbound file channel accepted",

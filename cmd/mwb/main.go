@@ -80,6 +80,7 @@ func main() {
 	edgeSide := flag.String("edge", "", "screen edge to switch: left or right (overrides config)")
 	bidirectional := flag.Bool("bidi", false, "enable bidirectional input (send local input to remote)")
 	noClipboard := flag.Bool("no-clipboard", false, "disable clipboard sharing (overrides config)")
+	retryTimeoutFlag := flag.Duration("retry-timeout", -1, "how long to actively retry outbound connections before switching to listen-only mode (overrides config, default 3m)")
 	flag.Parse()
 
 	level := slog.LevelInfo
@@ -102,12 +103,17 @@ func main() {
 	}
 
 	// Apply config defaults for flags not explicitly set on the command line.
-	// This allows config.toml to set edge/remote dims without requiring CLI flags.
+	// This allows config.toml to set edge/bidi/retry_timeout without requiring CLI flags.
 	if *edgeSide == "" {
 		*edgeSide = cfg.Edge
 	}
 	if *edgeSide == "" {
 		*edgeSide = "right" // final fallback
+	}
+	bidiEnabled := *bidirectional || cfg.BidiEnabled()
+	retryWindow := cfg.RetryDuration()
+	if *retryTimeoutFlag >= 0 {
+		retryWindow = *retryTimeoutFlag
 	}
 
 	// Clipboard runs by default. Either config (clipboard = false) or the
@@ -115,15 +121,26 @@ func main() {
 	clipboardEnabled := cfg.ClipboardEnabled() && !*noClipboard
 	keyboardLayout := input.ResolveKeyboardLayout(cfg.KeyboardLayout)
 
-	// PowerToys 0.101 changed the stream encryption. Pick the scheme before any
-	// connection is attempted.
+	// Pick the wire encryption scheme before any connection is attempted.
+	network.SetAuthStream(cfg.AuthStreamEnabled())
 	network.SetLegacyCrypto(cfg.LegacyCryptoEnabled())
-	if cfg.LegacyCryptoEnabled() {
+	if cfg.AuthStreamEnabled() {
+		slog.Info("using PowerToys MWB\\x01 authenticated stream encryption (AES-256-GCM)")
+	} else if cfg.LegacyCryptoEnabled() {
 		slog.Warn("legacy_crypto is set: using the stream encryption PowerToys used before 0.101")
 	}
 
 	slog.Debug("debug logging enabled")
-	slog.Info("mwb starting", "host", cfg.Host, "port", cfg.MessagePort(), "name", cfg.Name, "bidirectional", *bidirectional, "edge", *edgeSide, "clipboard", clipboardEnabled, "keyboard_layout", keyboardLayout)
+	slog.Info("mwb starting",
+		"host", cfg.Host,
+		"port", cfg.MessagePort(),
+		"name", cfg.Name,
+		"bidirectional", bidiEnabled,
+		"edge", *edgeSide,
+		"retry_timeout", retryWindow,
+		"clipboard", clipboardEnabled,
+		"keyboard_layout", keyboardLayout,
+	)
 
 	mouse, err := input.CreateVirtualMouse("mwb-mouse")
 	if err != nil {
@@ -180,8 +197,32 @@ func main() {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	usr1Ch := make(chan os.Signal, 1)
+	signal.Notify(usr1Ch, syscall.SIGUSR1)
+
+	reconnectCh := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-usr1Ch:
+				select {
+				case reconnectCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	status := newStatusWriter("", cfg.Host, *edgeSide, bidiEnabled)
+	defer status.Clear()
 
 	// Start TCP server to accept incoming connections from Windows MWB.
 	// Only the configured host (cfg.Host) is accepted as an inbound peer.
@@ -203,35 +244,52 @@ func main() {
 		}
 	}
 
+	loopDone := make(chan struct{})
 	go func() {
-		for {
-			// Race: try outbound connect AND accept inbound — first one wins
-			addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.MessagePort()))
-			slog.Info("connecting", "addr", addr)
-
-			connectStop := make(chan struct{})
-			outgoingCh := network.ConnectWithRetry(
+		defer close(loopDone)
+		addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.MessagePort()))
+		startOutbound := func(stop <-chan struct{}) <-chan *network.Conn {
+			slog.Info("connecting", "addr", addr, "retry_window", retryWindow)
+			return network.ConnectWithRetry(
 				addr,
 				cfg.Key,
 				cfg.Name,
 				10*time.Second,
-				time.Second,
-				connectStop,
+				2*time.Second,
+				stop,
 			)
+		}
 
-			// Wait for either outbound or inbound connection
+		var pendingConn *network.Conn
+		for {
 			var conn *network.Conn
-			select {
-			case conn = <-outgoingCh:
-				slog.Info("connected (outbound)", "remote", conn.RemoteName)
-			case conn = <-incomingCh:
-				slog.Info("connected (inbound)", "remote", conn.RemoteName)
+			var dir string
+			if pendingConn != nil {
+				conn = pendingConn
+				pendingConn = nil
+				dir = "inbound"
+			} else {
+				var ok bool
+				conn, dir, ok = awaitConnection(
+					ctx,
+					retryWindow,
+					startOutbound,
+					incomingCh,
+					reconnectCh,
+					status.SetConnecting,
+					status.SetListening,
+				)
+				if !ok {
+					return
+				}
 			}
-			close(connectStop)
+			slog.Info("connected ("+dir+")", "remote", conn.RemoteName)
+			status.SetConnected(conn.RemoteName)
 			activeMachineID.Store(conn.MachineID)
 			handler.OnBecameActive = nil
 			handler.OnActivated = nil
 			handler.OnReclaimed = nil
+			handler.OnInboundMouse = nil
 
 			// Start clipboard sharing on the auto-detected display unless disabled.
 			var clipMgr *clipboard.Manager
@@ -268,11 +326,12 @@ func main() {
 
 			// Start bidirectional capture if enabled
 			var cap *capture.Capturer
-			if *bidirectional {
+			if bidiEnabled {
 				screen := capture.GetScreenSize()
 				slog.Info("screen detected", "width", screen.Width, "height", screen.Height)
 
 				cap = capture.New(conn, screen, *edgeSide)
+				cap.OnOwnershipChanged = status.SetCursorLocal
 				if clipMgr != nil {
 					// Capturer can return the cursor locally when its virtual remote
 					// position reaches the shared edge; no network activation packet
@@ -294,6 +353,7 @@ func main() {
 				// Recenter at the configured edge before releasing input.
 				handler.OnActivated = func() { cap.SetActive(true) }
 				handler.OnReclaimed = func() { cap.SetActive(true) }
+				handler.OnInboundMouse = cap.ReleaseForInboundMouse
 
 				if err := cap.Run(); err != nil {
 					slog.Error("capture start failed", "err", err)
@@ -302,9 +362,35 @@ func main() {
 				}
 			}
 
-			if err := network.ReceiveLoop(conn, handler); err != nil {
+			// Interrupt the active receive loop on shutdown, explicit reconnect
+			// (SIGUSR1), or when the peer opens a newer inbound socket (PowerToys
+			// opens its own client socket after seeing us and routes traffic to
+			// that newer MachineID, so adopting it avoids a dead duplicate socket).
+			recvDone := make(chan struct{})
+			watcherDone := make(chan struct{})
+			go func() {
+				defer close(watcherDone)
+				select {
+				case <-recvDone:
+				case <-ctx.Done():
+					_ = conn.Close()
+				case <-reconnectCh:
+					slog.Info("reconnect requested; cycling active connection")
+					_ = conn.Close()
+				case nextConn, open := <-incomingCh:
+					if open && nextConn != nil {
+						slog.Info("newer inbound connection established; switching to it", "remote", nextConn.RemoteName)
+						pendingConn = nextConn
+						_ = conn.CloseSilent()
+					}
+				}
+			}()
+
+			if err := network.ReceiveLoop(conn, handler); err != nil && ctx.Err() == nil {
 				slog.Error("receive loop error", "err", err)
 			}
+			close(recvDone)
+			<-watcherDone
 
 			// Stop capture first — prevents in-flight SendPacket after conn.Close()
 			if cap != nil {
@@ -317,11 +403,29 @@ func main() {
 			}
 			activeMachineID.CompareAndSwap(conn.MachineID, 0)
 
-			_ = conn.Close()
-			slog.Info("disconnected, will reconnect in 100ms")
+			if pendingConn != nil {
+				_ = conn.CloseSilent()
+			} else {
+				_ = conn.Close()
+			}
+			if ctx.Err() != nil {
+				if pendingConn != nil {
+					_ = pendingConn.Close()
+					pendingConn = nil
+				}
+				return
+			}
+			if pendingConn == nil {
+				slog.Info("disconnected, restarting reconnect cycle")
+			}
 		}
 	}()
 
 	sig := <-sigCh
 	slog.Info("shutting down", "signal", sig)
+	cancel()
+	select {
+	case <-loopDone:
+	case <-time.After(3 * time.Second):
+	}
 }

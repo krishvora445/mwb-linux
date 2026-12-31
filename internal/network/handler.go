@@ -39,6 +39,9 @@ type Handler struct {
 	// topology and connection direction; clipboard activation needs both.
 	OnBecameActive func()
 	OnActivated    func() // called when remote sends MachineSwitched
+	// OnInboundMouse is called when remote sends a Mouse packet so the capturer
+	// can release local input grabs without overwriting the incoming position.
+	OnInboundMouse func()
 	// ShouldActivate optionally rejects MachineSwitched packets from the wrong edge.
 	ShouldActivate func() bool
 	OnReclaimed    func() // called when server sends NextMachine from the shared edge
@@ -59,6 +62,7 @@ type Handler struct {
 	inX, inY         int32 // current injected absolute position (0-65535)
 	lastInX, lastInY int32 // last absolute position reported by the remote
 	inSeeded         bool  // false until the first inbound move seeds the tracker
+	lastInboundLog   time.Time
 }
 
 // HandlePacket dispatches a packet to the appropriate handler.
@@ -75,7 +79,7 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 		h.handleKeyboard(pkt)
 	case protocol.MachineSwitched:
 		if h.ShouldActivate != nil && !h.ShouldActivate() {
-			slog.Debug("MachineSwitched ignored — remote cursor is not on our shared edge", "src", pkt.Src)
+			slog.Info("MachineSwitched ignored — remote cursor is not on our shared edge", "src", pkt.Src)
 			return
 		}
 		slog.Info("MachineSwitched: cursor switched to us", "src", pkt.Src)
@@ -92,7 +96,7 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 		slog.Debug("HideMouse received — cursor leaving us", "src", pkt.Src)
 	case protocol.NextMachine:
 		if h.ShouldReclaim != nil && !h.ShouldReclaim(pkt.Mouse.X, pkt.Mouse.Y, pkt.Mouse.WheelDelta) {
-			slog.Debug("NextMachine ignored — requested landing point is not on our shared edge",
+			slog.Info("NextMachine ignored — requested landing point is not on our shared edge",
 				"targetID", pkt.Mouse.WheelDelta, "requestX", pkt.Mouse.X, "requestY", pkt.Mouse.Y)
 			return
 		}
@@ -119,6 +123,14 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 }
 
 func (h *Handler) handleMouse(pkt *protocol.Packet) {
+	if h.OnInboundMouse != nil {
+		h.OnInboundMouse()
+	}
+	now := time.Now()
+	if now.Sub(h.lastInboundLog) > 3*time.Second {
+		slog.Info("inbound mouse packet from remote", "src", pkt.Src, "x", pkt.Mouse.X, "y", pkt.Mouse.Y, "flags", pkt.Mouse.DwFlags)
+	}
+	h.lastInboundLog = now
 	md := pkt.Mouse
 	var err error
 	switch int(md.DwFlags) {

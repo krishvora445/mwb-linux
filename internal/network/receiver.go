@@ -84,7 +84,7 @@ func ReceiveLoop(conn *Conn, handler *Handler) error {
 			// Handle Matrix packets (bit 128 set) — server sends these for machine layout
 			if pkt.Type&protocol.Matrix == protocol.Matrix {
 				subType := pkt.Type &^ protocol.Matrix
-				slog.Debug("matrix packet received", "fullType", pkt.Type, "subType", subType, "src", pkt.Src)
+				slog.Info("matrix packet received", "fullType", pkt.Type, "subType", subType, "slot", pkt.Src, "name", pkt.MachineName())
 				if subType == protocol.Hi {
 					resp := &protocol.Packet{
 						Type: protocol.Hello,

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -242,5 +243,56 @@ legacy_crypto = true
 	}
 	if !cfg.LegacyCryptoEnabled() {
 		t.Error("legacy_crypto = true should select the pre-0.101 scheme")
+	}
+}
+
+func TestBidiAndRetryTimeout(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, []byte(`
+host = "10.42.0.227"
+key = "SomeKeyHere!1234"
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BidiEnabled() {
+		t.Error("bidi should default to false")
+	}
+	if cfg.RetryDuration() != 3*time.Minute {
+		t.Errorf("default RetryDuration = %v, want 3m", cfg.RetryDuration())
+	}
+
+	if err := os.WriteFile(path, []byte(`
+host = "10.42.0.227"
+key = "SomeKeyHere!1234"
+bidi = true
+retry_timeout = "45s"
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.BidiEnabled() {
+		t.Error("bidi = true should enable bidirectional mode")
+	}
+	if cfg.RetryDuration() != 45*time.Second {
+		t.Errorf("RetryDuration = %v, want 45s", cfg.RetryDuration())
+	}
+
+	if err := os.WriteFile(path, []byte(`
+host = "10.42.0.227"
+key = "SomeKeyHere!1234"
+retry_timeout = "not-a-duration"
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Error("invalid retry_timeout should fail Load")
 	}
 }
