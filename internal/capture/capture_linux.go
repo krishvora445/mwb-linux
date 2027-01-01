@@ -531,14 +531,25 @@ func (c *Capturer) pollCursorEdge() {
 	defer ticker.Stop()
 
 	errCount := 0
+	var lastRemoteScan time.Time
 	for {
 		select {
 		case <-c.stopCh:
 			return
 		case <-ticker.C:
 			if !c.IsActive() {
+				// While controlling the remote machine, a Bluetooth mouse can
+				// sleep/disconnect and reconnect on a new input node. Rescan
+				// periodically so a reconnected device is immediately grabbed
+				// instead of leaking local cursor motion while the keyboard
+				// stays grabbed on the remote machine.
+				if time.Since(lastRemoteScan) >= 150*time.Millisecond {
+					lastRemoteScan = time.Now()
+					c.applyIsolation()
+				}
 				continue
 			}
+			lastRemoteScan = time.Time{}
 			c.mu.Lock()
 			// canSwitch gate handles loop prevention — no time-based cooldown needed
 			c.mu.Unlock()
