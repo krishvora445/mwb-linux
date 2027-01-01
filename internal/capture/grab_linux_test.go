@@ -368,6 +368,85 @@ func TestRefreshDevices_ReplacesReplacedNodeAtSamePath(t *testing.T) {
 	}
 }
 
+func TestRemoteHotPlugRegrabsReconnectedDevice(t *testing.T) {
+	dir := t.TempDir()
+	kbd := filepath.Join(dir, "event4")
+	btMouse := filepath.Join(dir, "event22")
+	for _, p := range []string{kbd, btMouse} {
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+
+	var mu sync.Mutex
+	present := []string{kbd, btMouse}
+
+	c := &Capturer{
+		active:  false, // controlling remote machine
+		stopCh:  make(chan struct{}),
+		pointer: &recordingPointer{},
+		findDevicesFn: func() ([]string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), present...), nil
+		},
+		setGrabFn: func(*os.File, bool) error { return nil },
+		devices:   map[string]*trackedDevice{},
+	}
+
+	// Pre-populate keyboard + Bluetooth mouse as grabbed in remote mode.
+	fKbd, err := os.Open(kbd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fMouse, err := os.Open(btMouse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.devices[kbd] = &trackedDevice{file: fKbd, grab: true, grabbed: true}
+	c.devices[btMouse] = &trackedDevice{file: fMouse, grab: true, grabbed: true}
+
+	// Simulate Bluetooth mouse sleep/disconnect while cursor is still remote.
+	mu.Lock()
+	present = []string{kbd}
+	mu.Unlock()
+	if err := os.Remove(btMouse); err != nil {
+		t.Fatal(err)
+	}
+	c.applyIsolation()
+
+	c.mu.Lock()
+	if _, ok := c.devices[btMouse]; ok {
+		c.mu.Unlock()
+		t.Fatal("disconnected Bluetooth mouse should be evicted while remote")
+	}
+	c.mu.Unlock()
+
+	// Simulate Bluetooth mouse waking up & reconnecting at the same path while
+	// cursor is STILL remote. Calling applyIsolation (as pollCursorEdge now does
+	// every 150ms while !active) must reopen it.
+	fNew, err := os.Create(btMouse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fNew.Close()
+	mu.Lock()
+	present = []string{kbd, btMouse}
+	mu.Unlock()
+
+	c.applyIsolation()
+	defer c.Stop()
+
+	c.mu.Lock()
+	reconnected := c.devices[btMouse]
+	c.mu.Unlock()
+	if reconnected == nil {
+		t.Fatal("reconnected Bluetooth mouse was not re-tracked while remote")
+	}
+}
+
 // Stop() must make later refreshes inert, otherwise addDevice can call wg.Add
 // while Stop() is already inside wg.Wait().
 func TestRefreshDevices_InertAfterStop(t *testing.T) {
