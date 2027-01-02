@@ -22,12 +22,19 @@ import (
 )
 
 const (
+	evSyn = 0x00
 	evKey = 0x01
 	evRel = 0x02
+
+	synReport = 0x00
 
 	relX     = 0x00
 	relY     = 0x01
 	relWheel = 0x08
+
+	// Cap remote mouse move packets to ~125 Hz (8ms) while coalescing REL_X+REL_Y
+	// per EV_SYN and collapsing intermediate positions during Wi-Fi congestion.
+	defaultMoveInterval = 8 * time.Millisecond
 
 	inputEventSize = 24
 
@@ -76,8 +83,10 @@ type Capturer struct {
 	grabMu          sync.Mutex                 // serializes isolation changes; never held with mu
 	setGrabFn       func(*os.File, bool) error // test seam; nil uses the real ioctl
 	findDevicesFn   func() ([]string, error)   // test seam; nil scans /dev/input
-	pointer         pointerPositioner          // one persistent X11 connection for edge polling
+	sendMouseFn     func(x, y, wheelDelta, flags int32)
+	pointer         pointerPositioner // one persistent X11 connection for edge polling
 	stopCh          chan struct{}
+	moveCh          chan struct{}             // buffered(1): wakes moveSender to flush latest remote cursor pos
 	wg              sync.WaitGroup            // tracks all goroutines for clean Stop()
 	devices         map[string]*trackedDevice // open /dev/input/event* fds, keyed by path
 	stopped         bool                      // set by Stop(); blocks new goroutines racing wg.Wait
@@ -85,6 +94,10 @@ type Capturer struct {
 	switchSent      time.Time                 // when we last sent switch packets
 	lastActivated   time.Time                 // when cursor last arrived on this machine
 	lastRemoteMove  time.Time                 // when local evdev last moved the remote cursor
+	pendingMove     bool                      // true when remoteX/remoteY has an unsent position
+	pendingMoveX    int32                     // latest absolute wire X (0-65535)
+	pendingMoveY    int32                     // latest absolute wire Y (0-65535)
+	moveInterval    time.Duration             // minimum spacing between WM_MOUSEMOVE packets
 	remoteX         int32                     // virtual cursor position on remote (pixels)
 	remoteY         int32                     // virtual cursor position on remote (pixels)
 	remoteW         int32                     // detected remote screen width
@@ -117,15 +130,17 @@ type trackedDevice struct {
 // descriptors, and the kernel dropped them when those descriptors closed.
 func New(conn *network.Conn, screen ScreenInfo, edgeSide string) *Capturer {
 	return &Capturer{
-		conn:      conn,
-		screen:    screen,
-		active:    true,
-		edgeSide:  edgeSide,
-		stopCh:    make(chan struct{}),
-		remoteW:   defaultRemoteWidth,
-		remoteH:   defaultRemoteHeight,
-		accelMult: defaultAccelMultiplier,
-		canSwitch: false, // arm once cursor is observed away from the switch edge
+		conn:         conn,
+		screen:       screen,
+		active:       true,
+		edgeSide:     edgeSide,
+		stopCh:       make(chan struct{}),
+		moveCh:       make(chan struct{}, 1),
+		moveInterval: defaultMoveInterval,
+		remoteW:      defaultRemoteWidth,
+		remoteH:      defaultRemoteHeight,
+		accelMult:    defaultAccelMultiplier,
+		canSwitch:    false, // arm once cursor is observed away from the switch edge
 	}
 }
 
@@ -143,6 +158,7 @@ func (c *Capturer) SetActive(active bool) {
 	if shouldEnable {
 		c.switchSent = time.Time{}
 		c.lastActivated = time.Now()
+		c.pendingMove = false
 		c.canSwitch = false // must move away from local edge before next outbound switch
 		c.canReturn = false // must move away from remote edge before next return switch
 	}
@@ -179,6 +195,7 @@ func (c *Capturer) ReleaseForInboundMouse() {
 	c.active = true
 	c.switchSent = time.Time{}
 	c.lastActivated = time.Now()
+	c.pendingMove = false
 	c.canSwitch = false
 	c.canReturn = false
 	onActivated := c.OnActivated
@@ -394,10 +411,20 @@ func (c *Capturer) Run() error {
 	}
 	slog.Info("found input devices", "count", len(devices))
 
-	c.wg.Add(1)
+	if c.moveCh == nil {
+		c.moveCh = make(chan struct{}, 1)
+	}
+	if c.moveInterval == 0 {
+		c.moveInterval = defaultMoveInterval
+	}
+	c.wg.Add(2)
 	go func() {
 		defer c.wg.Done()
 		c.pollCursorEdge()
+	}()
+	go func() {
+		defer c.wg.Done()
+		c.moveSender()
 	}()
 	for _, d := range devices {
 		c.addDevice(d)
@@ -924,6 +951,10 @@ func (c *Capturer) handleEvent(ev inputEvent) {
 	}
 
 	switch ev.Type {
+	case evSyn:
+		if ev.Code == synReport {
+			c.signalPendingMove()
+		}
 	case uint16(evAbsType):
 		// Raw absolute movement cannot be forwarded. Return local control
 		// explicitly without altering the normal mouse-switching paths.
@@ -933,6 +964,71 @@ func (c *Capturer) handleEvent(ev inputEvent) {
 		c.handleRel(ev)
 	case evKey:
 		c.handleKey(ev)
+	}
+}
+
+func (c *Capturer) signalPendingMove() {
+	c.mu.Lock()
+	hasPending := c.pendingMove && !c.active
+	moveCh := c.moveCh
+	c.mu.Unlock()
+	if !hasPending || moveCh == nil {
+		return
+	}
+	select {
+	case moveCh <- struct{}{}:
+	default:
+	}
+}
+
+// moveSender flushes coalesced WM_MOUSEMOVE updates on its own goroutine so
+// network latency never blocks evdev reads or holds c.mu. Intermediate moves
+// arriving while a write is in flight or within moveInterval collapse into the
+// latest cursor position.
+func (c *Capturer) moveSender() {
+	var lastSent time.Time
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-c.moveCh:
+		}
+
+		for {
+			c.mu.Lock()
+			if c.active || !c.pendingMove {
+				c.pendingMove = false
+				c.mu.Unlock()
+				break
+			}
+			interval := c.moveInterval
+			c.mu.Unlock()
+
+			if interval > 0 && !lastSent.IsZero() {
+				if wait := interval - time.Since(lastSent); wait > 0 {
+					timer := time.NewTimer(wait)
+					select {
+					case <-c.stopCh:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+			}
+
+			c.mu.Lock()
+			if c.active || !c.pendingMove {
+				c.pendingMove = false
+				c.mu.Unlock()
+				break
+			}
+			absX, absY := c.pendingMoveX, c.pendingMoveY
+			c.pendingMove = false
+			c.mu.Unlock()
+
+			c.emitMouse(absX, absY, 0, protocol.WM_MOUSEMOVE)
+			lastSent = time.Now()
+		}
 	}
 }
 
@@ -975,7 +1071,10 @@ func (c *Capturer) handleRel(ev inputEvent) {
 			c.remoteY = c.remoteH
 		}
 	case relWheel:
-		c.sendMouseLocked(0, 0, ev.Value*120, protocol.WM_MOUSEWHEEL)
+		delta := ev.Value * 120
+		c.mu.Unlock()
+		c.emitMouse(0, 0, delta, protocol.WM_MOUSEWHEEL)
+		c.mu.Lock()
 		return
 	default:
 		return
@@ -1020,6 +1119,7 @@ func (c *Capturer) handleRel(ev inputEvent) {
 		remY := c.remoteY
 		slog.Info("remote edge hit — switching back to Ubuntu", "remoteX", c.remoteX, "remoteY", remY)
 		c.active = true
+		c.pendingMove = false
 		onActivated := c.OnActivated
 		onOwnershipChanged := c.OnOwnershipChanged
 		c.switchSent = time.Time{}
@@ -1044,10 +1144,13 @@ func (c *Capturer) handleRel(ev inputEvent) {
 		return
 	}
 
-	// Send absolute mouse position to remote
+	// Record latest absolute mouse position to be flushed on EV_SYN by
+	// moveSender() without holding c.mu during network I/O.
 	absX := int32(float64(c.remoteX) / float64(c.remoteW) * 65535)
 	absY := int32(float64(c.remoteY) / float64(c.remoteH) * 65535)
-	c.sendMouseLocked(absX, absY, 0, protocol.WM_MOUSEMOVE)
+	c.pendingMove = true
+	c.pendingMoveX = absX
+	c.pendingMoveY = absY
 }
 
 func (c *Capturer) handleKey(ev inputEvent) {
@@ -1147,8 +1250,9 @@ func (c *Capturer) handleKey(ev inputEvent) {
 			c.mu.Lock()
 			absX := int32(float64(c.remoteX) / float64(c.remoteW) * 65535)
 			absY := int32(float64(c.remoteY) / float64(c.remoteH) * 65535)
+			c.pendingMove = false
 			c.mu.Unlock()
-			c.sendMouse(absX, absY, 0, flags)
+			c.emitMouse(absX, absY, 0, flags)
 		}
 		return
 	}
@@ -1188,24 +1292,18 @@ func (c *Capturer) handleKey(ev inputEvent) {
 	}
 }
 
-func (c *Capturer) sendMouse(x, y, wheelDelta, flags int32) {
-	pkt := &protocol.Packet{
-		Type: protocol.Mouse,
-		Src:  c.conn.MachineID,
-		Des:  c.conn.RemoteID,
+func (c *Capturer) emitMouse(x, y, wheelDelta, flags int32) {
+	if c.sendMouseFn != nil {
+		c.sendMouseFn(x, y, wheelDelta, flags)
+		return
 	}
-	pkt.Mouse.X = x
-	pkt.Mouse.Y = y
-	pkt.Mouse.WheelDelta = wheelDelta
-	pkt.Mouse.DwFlags = flags
-
-	if err := c.conn.SendPacket(pkt); err != nil {
-		slog.Debug("send mouse failed", "err", err)
-	}
+	c.sendMouse(x, y, wheelDelta, flags)
 }
 
-// sendMouseLocked sends a mouse packet (caller must hold c.mu).
-func (c *Capturer) sendMouseLocked(x, y, wheelDelta, flags int32) {
+func (c *Capturer) sendMouse(x, y, wheelDelta, flags int32) {
+	if c.conn == nil {
+		return
+	}
 	pkt := &protocol.Packet{
 		Type: protocol.Mouse,
 		Src:  c.conn.MachineID,

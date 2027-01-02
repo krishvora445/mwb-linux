@@ -185,9 +185,17 @@ func newSecureStreamForRole(raw net.Conn, securityKey, machineName string, timeo
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(10 * time.Second)
-		// Match OG MWB: 320KB send/recv buffers (default is ~16KB)
-		_ = tc.SetWriteBuffer(320 * 1024)
-		_ = tc.SetReadBuffer(320 * 1024)
+		if isClipboard {
+			// Bulk file/clipboard channel: large buffers, default Best-Effort QoS.
+			_ = tc.SetWriteBuffer(320 * 1024)
+			_ = tc.SetReadBuffer(320 * 1024)
+		} else {
+			// Interactive control channel: compact write buffer + WMM AC_VO / DSCP EF
+			// priority so mouse/keyboard packets bypass bulk LAN transfers.
+			_ = tc.SetWriteBuffer(32 * 1024)
+			_ = tc.SetReadBuffer(64 * 1024)
+			tuneControlSocket(raw)
+		}
 	}
 
 	useAuth := authStreamCrypto.Load()
@@ -730,10 +738,10 @@ func (c *Conn) Reader() io.Reader { return c.dec }
 // Writer exposes the encrypted stream for the same reason.
 func (c *Conn) Writer() io.Writer { return c.enc }
 
-// SendPacket marshals, stamps, and sends a packet with a 500ms write deadline
-// matching OG MWB's SendTimeout to prevent stuck writes from blocking.
-// sendMu serializes all writes: cipher.CBCEncrypter mutates internal IV state
-// on every call and is not safe for concurrent use.
+// SendPacket marshals, stamps, and sends a packet with a 3s write deadline so
+// brief Wi-Fi congestion bursts (e.g. concurrent LAN file transfers) don't
+// abort the stream while still bounding permanently stalled sockets.
+// sendMu serializes all writes: cipher/GCM sequence state is not goroutine-safe.
 func (c *Conn) SendPacket(p *protocol.Packet) error {
 	// Wrap before reaching 0x7FFFFFFF — protocol requires non-zero, non-negative IDs.
 	if c.nextID.Load() >= 0x7FFFFF00 {
@@ -744,8 +752,15 @@ func (c *Conn) SendPacket(p *protocol.Packet) error {
 	protocol.StampPacket(buf, c.magic)
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
-	_ = c.raw.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+	_ = c.raw.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	_, err := c.enc.Write(buf)
+	if err != nil && c.authStream != nil {
+		// An interrupted write on an authenticated GCM stream can advance
+		// sendSeq without delivering the full record, permanently desyncing the
+		// peer. Close the socket so ReceiveLoop reconnects cleanly instead of
+		// hanging until a heartbeat timeout.
+		_ = c.raw.Close()
+	}
 	return err
 }
 

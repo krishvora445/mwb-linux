@@ -437,3 +437,88 @@ func TestHotkeyCtrlAltRightForcesLocalControlEvenAfterRepeat(t *testing.T) {
 		t.Fatalf("Ctrl+Alt+Right did not force local control: active=%v grabbed=%d", c.IsActive(), grabbed())
 	}
 }
+
+func TestMoveCoalescingCombinesXYAndDropsStaleBacklog(t *testing.T) {
+	c := New(nil, ScreenInfo{Width: 1920, Height: 1080}, "right")
+	c.active = false
+	c.remoteX = 500
+	c.remoteY = 500
+	c.accelMult = 1.0
+	c.moveInterval = 10 * time.Millisecond
+
+	type sentMove struct{ x, y int32 }
+	var mu sync.Mutex
+	var sent []sentMove
+	firstStarted := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	doneSecond := make(chan struct{}, 1)
+
+	c.sendMouseFn = func(x, y, _, _ int32) {
+		mu.Lock()
+		n := len(sent)
+		sent = append(sent, sentMove{x, y})
+		mu.Unlock()
+		if n == 0 {
+			firstStarted <- struct{}{}
+			<-releaseFirst
+		} else {
+			select {
+			case doneSecond <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.moveSender()
+	}()
+	defer c.Stop()
+
+	// Diagonal move: REL_X + REL_Y + EV_SYN should produce a single packet with both axes.
+	c.handleEvent(inputEvent{Type: evRel, Code: relX, Value: 100})
+	c.handleEvent(inputEvent{Type: evRel, Code: relY, Value: 40})
+	c.handleEvent(inputEvent{Type: evSyn, Code: synReport, Value: 0})
+
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first coalesced mouse move was not sent")
+	}
+
+	// While the first packet is blocked on a congested link, burst 20 more moves.
+	for i := 0; i < 20; i++ {
+		c.handleEvent(inputEvent{Type: evRel, Code: relX, Value: 10})
+		c.handleEvent(inputEvent{Type: evRel, Code: relY, Value: 5})
+		c.handleEvent(inputEvent{Type: evSyn, Code: synReport, Value: 0})
+	}
+	close(releaseFirst)
+
+	select {
+	case <-doneSecond:
+	case <-time.After(time.Second):
+		t.Fatal("coalesced latest mouse move was not sent after congestion cleared")
+	}
+	// Give moveSender a brief moment to confirm no extra stale packets follow.
+	time.Sleep(30 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 2 {
+		t.Fatalf("sent %d mouse move packets, want 2 (1 initial XY + 1 collapsed latest)", len(sent))
+	}
+	toWire := func(px, dim int32) int32 {
+		return int32(float64(px) / float64(dim) * 65535)
+	}
+	wantFirstX := toWire(600, 1920)
+	wantFirstY := toWire(540, 1080)
+	if sent[0].x != wantFirstX || sent[0].y != wantFirstY {
+		t.Fatalf("first move = (%d,%d), want (%d,%d)", sent[0].x, sent[0].y, wantFirstX, wantFirstY)
+	}
+	wantLastX := toWire(800, 1920)
+	wantLastY := toWire(640, 1080)
+	if sent[1].x != wantLastX || sent[1].y != wantLastY {
+		t.Fatalf("latest move = (%d,%d), want (%d,%d)", sent[1].x, sent[1].y, wantLastX, wantLastY)
+	}
+}
